@@ -14,3 +14,8 @@ export type RootStackParamList = {
   ProjectDetail: { projectId: string };
   ProjectForm: { projectId?: string } | undefined;
 };
+
+export type AuthStackParamList = {
+  Login: undefined;
+  Register: undefined;
+};
