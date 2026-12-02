@@ -1,7 +1,7 @@
 import { AxiosError } from 'axios';
 import type { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { projects as seedProjects } from '@/data/mockData';
-import type { Donation, NewDonation, Project, ProjectInput } from '@/types';
+import type { AuthSession, AuthUser, Donation, NewDonation, Project, ProjectInput } from '@/types';
 import { normalizeText } from '@/utils/search';
 
 const LATENCY_MS = 700;
@@ -11,6 +11,43 @@ let projectsDb: Project[] = seedProjects.map((project) => ({ ...project }));
 let donationsDb: Donation[] = [];
 let nextId = 1;
 let nextProjectNumber = seedProjects.length + 1;
+
+const ACCESS_TTL_MS = 60000;
+const REFRESH_TTL_MS = 1000 * 60 * 60 * 24 * 7;
+
+type TokenKind = 'access' | 'refresh';
+
+interface StoredUser extends AuthUser {
+  password: string;
+}
+
+let usersDb: StoredUser[] = [{ id: 'u1', name: 'Alicia Demo', email: 'demo@cauce.org', password: 'Cauce2026' }];
+let nextUserNumber = 2;
+
+function makeToken(userId: string, kind: TokenKind): string {
+  const ttl = kind === 'access' ? ACCESS_TTL_MS : REFRESH_TTL_MS;
+  return `cauce.${userId}.${Date.now() + ttl}.${kind}`;
+}
+
+function readToken(token: string, kind: TokenKind): { userId: string; expired: boolean } | null {
+  const [prefix, userId, expiresAt, tokenKind] = token.split('.');
+  if (prefix !== 'cauce' || !userId || !expiresAt || tokenKind !== kind) {
+    return null;
+  }
+  return { userId, expired: Number(expiresAt) < Date.now() };
+}
+
+function toPublicUser(user: StoredUser): AuthUser {
+  return { id: user.id, name: user.name, email: user.email };
+}
+
+function issueSession(user: StoredUser): AuthSession {
+  return {
+    user: toPublicUser(user),
+    accessToken: makeToken(user.id, 'access'),
+    refreshToken: makeToken(user.id, 'refresh'),
+  };
+}
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,6 +71,50 @@ export const mockAdapter: AxiosAdapter = async (config) => {
   await wait(LATENCY_MS);
   const method = (config.method ?? 'get').toLowerCase();
   const url = config.url ?? '';
+
+    if (method === 'post' && url === '/auth/login') {
+    const body = JSON.parse(String(config.data)) as { email: string; password: string };
+    const user = usersDb.find((item) => item.email === body.email.trim().toLowerCase());
+    if (!user || user.password !== body.password) {
+      return fail(config, 401, 'Correo o contraseña incorrectos');
+    }
+    return respond(config, 200, issueSession(user));
+  }
+
+  if (method === 'post' && url === '/auth/register') {
+    const body = JSON.parse(String(config.data)) as { name: string; email: string; password: string };
+    const email = body.email.trim().toLowerCase();
+    if (usersDb.some((item) => item.email === email)) {
+      return fail(config, 422, 'Ya existe una cuenta con ese correo');
+    }
+    const user: StoredUser = { id: `u${nextUserNumber++}`, name: body.name.trim(), email, password: body.password };
+    usersDb = [...usersDb, user];
+    return respond(config, 201, issueSession(user));
+  }
+
+  if (method === 'post' && url === '/auth/refresh') {
+    const body = JSON.parse(String(config.data)) as { refreshToken: string };
+    const parsed = readToken(body.refreshToken, 'refresh');
+    const user = parsed ? usersDb.find((item) => item.id === parsed.userId) : undefined;
+    if (!parsed || parsed.expired || !user) {
+      return fail(config, 401, 'Sesión expirada, inicia sesión de nuevo');
+    }
+    return respond(config, 200, {
+      accessToken: makeToken(user.id, 'access'),
+      refreshToken: makeToken(user.id, 'refresh'),
+    });
+  }
+
+  const bearer = String(config.headers.get('Authorization') ?? '').replace('Bearer ', '');
+  const accessInfo = readToken(bearer, 'access');
+  const currentUser = accessInfo ? usersDb.find((item) => item.id === accessInfo.userId) : undefined;
+  if (!accessInfo || accessInfo.expired || !currentUser) {
+    return fail(config, 401, 'Sesión expirada');
+  }
+
+  if (method === 'get' && url === '/auth/me') {
+    return respond(config, 200, toPublicUser(currentUser));
+  }
 
   if (method === 'get' && url === '/projects') {
     return respond(config, 200, projectsDb);
